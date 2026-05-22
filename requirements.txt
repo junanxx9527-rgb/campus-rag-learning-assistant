@@ -1,0 +1,13 @@
+# 校园智能学习辅助平台 — 依赖
+# 核心依赖（必需）
+fastapi>=0.110
+uvicorn[standard]>=0.27
+pydantic>=2.6
+python-multipart>=0.0.9      # 文件上传
+PyMuPDF>=1.24                # PDF 解析（import fitz）
+numpy>=1.26                  # 向量检索（余弦相似度向量库）
+
+# 可选依赖（按需安装，缺失时系统自动降级，不影响核心闭环运行）
+# python-pptx>=0.6.23        # 解析 PPT/PPTX 课件
+# python-docx>=1.1.0         # 解析 Word 文档
+# httpx>=0.27               # 调用 OpenAI 兼容大模型 / Embedding API（DeepSeek、通义千问、Ollama 等）
