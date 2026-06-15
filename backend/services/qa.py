@@ -77,9 +77,10 @@ def ask(user_id: int, course_id: int, question: str, top_k: Optional[int] = None
             " VALUES(?,?,?,?,?,?,?)",
             (user_id, course_id, question, answer, mode, json.dumps(citations, ensure_ascii=False), now()),
         )
+        # 仅记录活动事件（minutes=0）；真实学习时长由前端心跳上报，不再硬编码估算
         conn.execute(
             "INSERT INTO study_logs(user_id, course_id, activity, minutes, created_at) VALUES(?,?,?,?,?)",
-            (user_id, course_id, "ask", 3.0, now()),
+            (user_id, course_id, "ask", 0.0, now()),
         )
 
     return {"answer": answer, "mode": mode, "citations": citations}

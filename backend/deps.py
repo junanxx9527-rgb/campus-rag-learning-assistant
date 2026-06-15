@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from fastapi import Depends, Header, HTTPException, status
 
-from .database import get_conn
+from .database import get_conn, now
 
 
 def get_current_user(authorization: str = Header(default="")) -> dict:
@@ -13,11 +13,16 @@ def get_current_user(authorization: str = Header(default="")) -> dict:
     if not token:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "未登录或缺少令牌")
     with get_conn() as conn:
+        # 仅接受未过期会话；legacy 无 expires_at 的旧令牌一律视为失效，需重新登录
         row = conn.execute(
             "SELECT u.id, u.username, u.role, u.display_name FROM sessions s"
-            " JOIN users u ON s.user_id=u.id WHERE s.token=?",
-            (token,),
+            " JOIN users u ON s.user_id=u.id"
+            " WHERE s.token=? AND s.expires_at IS NOT NULL AND s.expires_at >= ?",
+            (token, now()),
         ).fetchone()
+        if not row:
+            # 清理无效/过期令牌
+            conn.execute("DELETE FROM sessions WHERE token=?", (token,))
     if not row:
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "令牌无效或已过期")
     return dict(row)

@@ -7,8 +7,21 @@
 from __future__ import annotations
 
 from backend.config import SAMPLE_DIR
-from backend.database import get_conn, get_pilot_course_id, init_db
+from backend.database import get_conn, get_pilot_course_id, init_db, now
 from backend.services import ingest, mistakes
+
+# 第二门演示课程：用于展示「多课程切换」。暂无资料，知识库为空时前端有对应空状态。
+SECOND_COURSE = {
+    "name": "数据结构与算法",
+    "description": "演示课程：线性表、树、图与常见算法，用于展示多课程切换。",
+    "knowledge_points": [
+        ("数组与链表", "数组,链表,顺序表,指针,随机访问", "线性表的两种基本存储结构及其取舍。"),
+        ("栈与队列", "栈,队列,先进先出,后进先出,FIFO,LIFO", "受限线性表及其典型应用场景。"),
+        ("二叉树", "二叉树,遍历,前序,中序,后序,完全二叉树", "树结构的基本概念与遍历方式。"),
+        ("排序算法", "排序,冒泡,快速排序,归并,时间复杂度", "常见排序算法的思想与复杂度对比。"),
+        ("查找与哈希", "查找,二分,哈希表,散列,冲突", "高效查找的基本方法与哈希思想。"),
+    ],
+}
 
 # 示例错题（演示数据，绑定到 student 账户，用于展示薄弱点诊断与学习看板）
 DEMO_MISTAKES = [
@@ -60,16 +73,38 @@ def seed_demo_mistakes(course_id: int) -> int:
     return len(DEMO_MISTAKES)
 
 
+def seed_second_course() -> bool:
+    """创建第二门演示课程及其知识点（幂等）。返回是否新建。"""
+    with get_conn() as conn:
+        existing = conn.execute(
+            "SELECT id FROM courses WHERE name=?", (SECOND_COURSE["name"],)
+        ).fetchone()
+        if existing:
+            return False
+        cur = conn.execute(
+            "INSERT INTO courses(name, description, created_at) VALUES(?,?,?)",
+            (SECOND_COURSE["name"], SECOND_COURSE["description"], now()),
+        )
+        cid = cur.lastrowid
+        conn.executemany(
+            "INSERT INTO knowledge_points(course_id, name, keywords, description) VALUES(?,?,?,?)",
+            [(cid, n, k, d) for (n, k, d) in SECOND_COURSE["knowledge_points"]],
+        )
+    return True
+
+
 def seed_sample() -> None:
     init_db()
     course_id = get_pilot_course_id()
     print("[seed] 检查示例课程资料 …")
     n_docs = seed_documents(course_id)
     n_mis = seed_demo_mistakes(course_id)
-    if n_docs == 0 and n_mis == 0:
+    new_course = seed_second_course()
+    if n_docs == 0 and n_mis == 0 and not new_course:
         print("[seed] 示例数据已存在，跳过。")
     else:
-        print(f"[seed] 完成：新增 {n_docs} 份资料、{n_mis} 条示例错题。")
+        extra = "，新增演示课程《数据结构与算法》" if new_course else ""
+        print(f"[seed] 完成：新增 {n_docs} 份资料、{n_mis} 条示例错题{extra}。")
 
 
 if __name__ == "__main__":

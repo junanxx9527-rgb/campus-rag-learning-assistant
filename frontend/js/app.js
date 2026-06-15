@@ -3,8 +3,32 @@ import { api, getToken, setToken, clearToken } from "./api.js";
 import { lineChart, donut, paletteColor } from "./charts.js";
 
 const app = document.getElementById("app");
-const state = { user: null, system: null };
+const state = { user: null, system: null, courses: [], courseId: null, view: "dashboard" };
 let chatMessages = []; // 会话内问答消息
+let mistakeCache = []; // 当前课程错题列表（用于本地按状态过滤）
+let mistakeFilter = "all"; // all | pending | mastered
+
+// 当前选中课程的名称（用于界面展示）
+const currentCourseName = () => state.courses.find((c) => c.id === state.courseId)?.name || "课程";
+
+// ----------------------------------------------------------------- 真实学习时长追踪
+// 每 60s 上报一次，仅在「页面可见 且 用户近 5 分钟内有交互」时计入，避免挂机刷时长。
+const STUDY = { interval: 60, idleMs: 5 * 60 * 1000, lastActive: Date.now(), timer: null };
+["click", "keydown", "scroll", "mousemove", "touchstart"].forEach((ev) =>
+  document.addEventListener(ev, () => (STUDY.lastActive = Date.now()), { passive: true })
+);
+function startStudyTracker() {
+  if (STUDY.timer) return;
+  STUDY.timer = setInterval(() => {
+    if (!state.user) return;
+    if (document.visibilityState !== "visible") return;
+    if (Date.now() - STUDY.lastActive > STUDY.idleMs) return;
+    api.heartbeat(STUDY.interval, state.courseId).catch(() => {});
+  }, STUDY.interval * 1000);
+}
+function stopStudyTracker() {
+  if (STUDY.timer) { clearInterval(STUDY.timer); STUDY.timer = null; }
+}
 
 // ----------------------------------------------------------------- 工具
 const esc = (s) =>
@@ -31,6 +55,7 @@ async function mount() {
     try {
       state.user = await api.me();
       try { state.system = await api.system(); } catch {}
+      await loadCourses();
       return renderApp("dashboard");
     } catch { clearToken(); }
   }
@@ -102,6 +127,7 @@ async function doLogin() {
     const res = await api.login(u, p);
     setToken(res.token); state.user = res.user;
     try { state.system = await api.system(); } catch {}
+    await loadCourses();
     renderApp("dashboard");
   } catch (e) {
     err.textContent = e.message || "登录失败";
@@ -123,6 +149,7 @@ async function doRegister() {
     const res = await api.register(body);
     setToken(res.token); state.user = res.user;
     try { state.system = await api.system(); } catch {}
+    await loadCourses();
     renderApp("dashboard");
   } catch (e) {
     err.textContent = e.message || "注册失败";
@@ -138,8 +165,39 @@ const NAV = [
   { key: "mistakes", icon: "🎯", label: "错题诊断", title: "错题薄弱点诊断", crumb: "错误归类 · 知识点映射" },
 ];
 
+// 加载课程列表并选定当前课程（保留已选课程，否则取第一门）
+async function loadCourses() {
+  try {
+    state.courses = await api.courses();
+  } catch { state.courses = []; }
+  if (!state.courses.some((c) => c.id === state.courseId)) {
+    state.courseId = state.courses[0]?.id ?? null;
+  }
+}
+
+// 课程选择器（多课程时才显示；单课程时仅作当前课程标识）
+function courseSelector() {
+  if (!state.courses.length) return "";
+  const opts = state.courses
+    .map((c) => `<option value="${c.id}" ${c.id === state.courseId ? "selected" : ""}>${esc(c.name)}</option>`)
+    .join("");
+  return `<label class="course-pick"><span class="ic">📚</span><select id="courseSel">${opts}</select></label>`;
+}
+
+// 切换课程：刷新系统统计与问答会话，重渲染当前视图
+async function changeCourse(id) {
+  const cid = Number(id);
+  if (cid === state.courseId) return;
+  state.courseId = cid;
+  chatMessages = [];                       // 问答会话按课程隔离，切换后重新加载
+  try { state.system = await api.system(); } catch {}
+  navigate(state.view);
+}
+
 function renderApp(view) {
   const u = state.user;
+  STUDY.lastActive = Date.now();
+  startStudyTracker();
   const modeBadge = systemBadge();
   app.innerHTML = `
   <div class="shell">
@@ -160,14 +218,16 @@ function renderApp(view) {
     <main class="main">
       <header class="topbar">
         <div><div class="crumb" id="crumb"></div><h1 id="pageTitle"></h1></div>
-        <div class="row">${modeBadge}</div>
+        <div class="row">${courseSelector()}${modeBadge}</div>
       </header>
       <div class="content" id="content"></div>
     </main>
   </div>`;
 
-  $("#logout").onclick = async () => { try { await api.logout(); } catch {} clearToken(); state.user = null; renderAuth(); };
+  $("#logout").onclick = async () => { stopStudyTracker(); try { await api.logout(); } catch {} clearToken(); state.user = null; renderAuth(); };
   $$("#nav .nav-item").forEach((b) => (b.onclick = () => navigate(b.dataset.view)));
+  const courseSel = $("#courseSel");
+  if (courseSel) courseSel.onchange = () => changeCourse(courseSel.value);
   navigate(view);
 }
 
@@ -184,6 +244,7 @@ function systemBadge() {
 
 function navigate(view) {
   const meta = NAV.find((n) => n.key === view) || NAV[0];
+  state.view = meta.key;
   $$("#nav .nav-item").forEach((b) => b.classList.toggle("active", b.dataset.view === view));
   $("#pageTitle").textContent = meta.title;
   $("#crumb").textContent = meta.crumb;
@@ -200,7 +261,7 @@ function loading(c, text = "加载中…") {
 async function viewDashboard(c) {
   loading(c);
   let d;
-  try { d = await api.dashboard(); } catch (e) { return errorBox(c, e); }
+  try { d = await api.dashboard(state.courseId); } catch (e) { return errorBox(c, e); }
   const o = d.overview;
   const stat = (k, v, unit, ic, bg) =>
     `<div class="card stat"><div class="ic" style="background:${bg}">${ic}</div><div class="k">${k}</div><div class="v mono">${v}<small>${unit || ""}</small></div></div>`;
@@ -248,7 +309,7 @@ async function viewDashboard(c) {
 
   // 薄弱点摘要
   try {
-    const rep = await api.report();
+    const rep = await api.report(state.courseId);
     const wp = rep.weak_points.slice(0, 4).map((w) => `
       <div class="between" style="padding:10px 0;border-bottom:1px solid var(--line)">
         <div><b>${esc(w.knowledge_point)}</b>
@@ -280,7 +341,7 @@ async function viewQA(c) {
 
   if (chatMessages.length === 0) {
     try {
-      const h = await api.qaHistory();
+      const h = await api.qaHistory(state.courseId);
       h.reverse().forEach((item) => {
         chatMessages.push({ role: "user", text: item.question });
         chatMessages.push({ role: "bot", text: item.answer, citations: item.citations, mode: item.mode });
@@ -329,7 +390,7 @@ async function sendQuestion() {
   const chat = $("#chat"); renderChat(chat);
   $("#send").disabled = true;
   try {
-    const res = await api.ask(q);
+    const res = await api.ask(q, state.courseId);
     chatMessages.pop();
     chatMessages.push({ role: "bot", text: res.answer, citations: res.citations, mode: res.mode });
   } catch (e) {
@@ -345,27 +406,36 @@ async function sendQuestion() {
 async function viewDocuments(c) {
   loading(c);
   let docs, kps;
-  try { [docs, kps] = await Promise.all([api.documents(), api.knowledgePoints()]); }
+  try { [docs, kps] = await Promise.all([api.documents(state.courseId), api.knowledgePoints(state.courseId)]); }
   catch (e) { return errorBox(c, e); }
+
+  const isTeacher = state.user?.role === "teacher";
 
   const rows = docs.length ? docs.map((d) => `
     <div class="doc-row">
       <div class="doc-name"><span class="ft">${fileExt(d.filename)}</span><span class="nm" title="${esc(d.filename)}">${esc(d.filename)}</span></div>
       <span class="badge primary">${d.num_chunks} 块</span>
       <span class="faint mono" style="font-size:12.5px">${fmtSize(d.size)} · ${esc((d.created_at || "").slice(0, 10))}</span>
-      <button class="btn ghost sm" data-del="${d.id}">删除</button>
-    </div>`).join("") : emptyState("知识库为空", "上传课程资料以构建知识库");
+      ${isTeacher ? `<button class="btn ghost sm" data-del="${d.id}">删除</button>` : ""}
+    </div>`).join("") : emptyState("知识库为空", isTeacher ? "上传课程资料以构建知识库" : "请联系教师上传课程资料");
+
+  const uploadCard = isTeacher ? `
+        <div class="card card-pad" style="margin-bottom:18px">
+          <div class="section-title" style="margin-bottom:14px">上传课程资料</div>
+          <div class="dropzone" id="drop"><div class="big">⬆️</div><div style="margin-top:8px">点击选择 或 拖拽文件到此</div>
+            <div class="faint" style="font-size:12.5px;margin-top:4px">支持 PDF / TXT / Markdown（PPTX、DOCX 需安装可选依赖）· 单文件 ≤ ${state.system?.max_upload_mb ?? 20} MB</div></div>
+          <input type="file" id="file" class="hidden" accept=".pdf,.txt,.md,.markdown,.pptx,.docx"/>
+          <div id="upStatus" class="muted" style="font-size:13px;margin-top:12px"></div>
+        </div>` : `
+        <div class="card card-pad" style="margin-bottom:18px">
+          <div class="section-title" style="margin-bottom:8px">课程资料</div>
+          <p class="faint" style="font-size:13px">课程资料由教师统一上传与管理；你可在「智能问答」中基于知识库提问。</p>
+        </div>`;
 
   c.innerHTML = `
     <div class="grid-2" style="align-items:start">
       <div>
-        <div class="card card-pad" style="margin-bottom:18px">
-          <div class="section-title" style="margin-bottom:14px">上传课程资料</div>
-          <div class="dropzone" id="drop"><div class="big">⬆️</div><div style="margin-top:8px">点击选择 或 拖拽文件到此</div>
-            <div class="faint" style="font-size:12.5px;margin-top:4px">支持 PDF / TXT / Markdown（PPTX、DOCX 需安装可选依赖）</div></div>
-          <input type="file" id="file" class="hidden" accept=".pdf,.txt,.md,.markdown,.pptx,.docx"/>
-          <div id="upStatus" class="muted" style="font-size:13px;margin-top:12px"></div>
-        </div>
+        ${uploadCard}
         <div class="card">
           <div class="between card-pad" style="padding-bottom:12px"><div class="section-title">知识库文档（${docs.length}）</div></div>
           <div>${rows}</div>
@@ -373,18 +443,20 @@ async function viewDocuments(c) {
       </div>
       <div class="card card-pad">
         <div class="section-title" style="margin-bottom:6px">课程知识点体系</div>
-        <p class="faint" style="font-size:12.5px;margin-bottom:14px">《Python基础》· 共 ${kps.length} 个知识点，用于错题映射与薄弱点诊断</p>
+        <p class="faint" style="font-size:12.5px;margin-bottom:14px">《${esc(currentCourseName())}》· 共 ${kps.length} 个知识点，用于错题映射与薄弱点诊断</p>
         <div class="kp-cloud">${kps.map((k) => `<span class="kp-tag" title="${esc(k.description)}">${esc(k.name)}</span>`).join("")}</div>
       </div>
     </div>`;
 
   $$("[data-del]").forEach((b) => (b.onclick = () => deleteDoc(b.dataset.del)));
   const fileInput = $("#file"), drop = $("#drop");
-  drop.onclick = () => fileInput.click();
-  fileInput.onchange = () => fileInput.files[0] && uploadFile(fileInput.files[0]);
-  ["dragover", "dragenter"].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add("over"); }));
-  ["dragleave", "drop"].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.remove("over"); }));
-  drop.addEventListener("drop", (e) => e.dataTransfer.files[0] && uploadFile(e.dataTransfer.files[0]));
+  if (isTeacher && drop && fileInput) {
+    drop.onclick = () => fileInput.click();
+    fileInput.onchange = () => fileInput.files[0] && uploadFile(fileInput.files[0]);
+    ["dragover", "dragenter"].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.add("over"); }));
+    ["dragleave", "drop"].forEach((ev) => drop.addEventListener(ev, (e) => { e.preventDefault(); drop.classList.remove("over"); }));
+    drop.addEventListener("drop", (e) => e.dataTransfer.files[0] && uploadFile(e.dataTransfer.files[0]));
+  }
 }
 
 async function uploadFile(file) {
@@ -392,6 +464,7 @@ async function uploadFile(file) {
   status.innerHTML = `<span class="spinner dark"></span> 正在解析、分块并向量化入库：${esc(file.name)} …`;
   const fd = new FormData();
   fd.append("file", file);
+  if (state.courseId) fd.append("course_id", state.courseId);
   try {
     const res = await api.upload("/api/documents/upload", fd);
     toast(`已入库：${file.name}（${res.num_chunks} 个文本块）`);
@@ -417,7 +490,7 @@ async function deleteDoc(id) {
 async function viewMistakes(c) {
   loading(c);
   let list, report;
-  try { [list, report] = await Promise.all([api.mistakes(), api.report()]); }
+  try { [list, report] = await Promise.all([api.mistakes(state.courseId), api.report(state.courseId)]); }
   catch (e) { return errorBox(c, e); }
 
   c.innerHTML = `
@@ -434,18 +507,34 @@ async function viewMistakes(c) {
     </div>
 
     <div class="card" style="margin-top:18px">
-      <div class="card-pad between" style="padding-bottom:12px"><div class="section-title">错题记录（${list.length}）</div></div>
+      <div class="card-pad between" style="padding-bottom:12px">
+        <div class="section-title">错题记录（${list.length}）</div>
+        <div class="seg" id="mFilter">
+          <button class="seg-btn" data-f="all">全部</button>
+          <button class="seg-btn" data-f="pending">待复习</button>
+          <button class="seg-btn" data-f="mastered">已掌握</button>
+        </div>
+      </div>
       <div class="card-pad" style="padding-top:0" id="mList"></div>
     </div>`;
 
+  mistakeCache = list;
   renderReport(report);
-  renderMistakeList(list);
+  renderMistakeList();
   $("#mSubmit").onclick = submitMistake;
+  $$("#mFilter .seg-btn").forEach((b) => (b.onclick = () => { mistakeFilter = b.dataset.f; renderMistakeList(); }));
 }
 
 function renderReport(report) {
   const box = $("#reportBox");
-  if (!report.total_mistakes) { box.innerHTML = `<div class="section-title" style="margin-bottom:10px">薄弱点诊断报告</div>${emptyState("暂无错题", "录入错题后自动生成诊断报告")}`; return; }
+  if (!box) return;
+  const masteredChip = report.mastered_count
+    ? `<span class="badge online dot" style="margin-left:8px">已掌握 ${report.mastered_count}</span>` : "";
+  if (!report.total_mistakes) {
+    box.innerHTML = `<div class="between" style="margin-bottom:10px"><div class="section-title">薄弱点诊断报告</div>${masteredChip}</div>
+      ${report.mastered_count ? `<p class="reason" style="background:var(--accent-soft);color:#0a857a">${esc(report.summary)}</p>` : emptyState("暂无待复习薄弱点", "录入错题后自动生成诊断报告")}`;
+    return;
+  }
   const items = report.weak_points.map((w, i) => {
     const snips = (w.review_snippets || []).map((s) => `<div class="cite" style="margin-top:8px"><div class="meta"><span class="src">📄 ${esc(s.source)}</span><span class="sec">${esc(s.section)}</span></div><div class="ex">${esc(s.excerpt)}</div></div>`).join("");
     return `<div style="padding:12px 0;border-bottom:1px solid var(--line)">
@@ -453,28 +542,55 @@ function renderReport(report) {
       <div class="faint" style="font-size:12.5px;margin:6px 0">${Object.entries(w.by_type).map(([t, n]) => `${esc(t)} ×${n}`).join(" · ")}</div>
       ${snips}</div>`;
   }).join("");
-  box.innerHTML = `<div class="section-title" style="margin-bottom:8px">薄弱点诊断报告</div>
+  box.innerHTML = `<div class="between" style="margin-bottom:8px"><div class="section-title">薄弱点诊断报告</div>${masteredChip}</div>
     <p class="reason" style="background:var(--primary-soft);color:var(--primary-deep)">${esc(report.summary)}</p>${items}`;
 }
 
-function renderMistakeList(list) {
+function renderMistakeList() {
   const box = $("#mList");
-  if (!list.length) { box.innerHTML = emptyState("还没有错题记录", "在左侧录入你的第一道错题"); return; }
+  if (!box) return;
+  $$("#mFilter .seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.f === mistakeFilter));
+  const list = mistakeCache.filter((m) => mistakeFilter === "all" || (m.review_status || "pending") === mistakeFilter);
+  if (!mistakeCache.length) { box.innerHTML = emptyState("还没有错题记录", "在左侧录入你的第一道错题"); return; }
+  if (!list.length) { box.innerHTML = emptyState(mistakeFilter === "mastered" ? "还没有已掌握的错题" : "没有待复习的错题", "切换上方筛选查看其它错题"); return; }
   box.innerHTML = list.map((m) => mistakeCard(m)).join("");
+  $$("[data-toggle]").forEach((b) => (b.onclick = () => toggleMistakeStatus(Number(b.dataset.toggle), b.dataset.to)));
 }
 
 function mistakeCard(m) {
   const snips = (m.review_snippets || []).slice(0, 2).map((s) =>
     `<div class="cite"><div class="meta"><span class="src">📄 ${esc(s.source)}</span><span class="sec">${esc(s.section)}</span></div><div class="ex">${esc(s.excerpt)}</div></div>`).join("");
-  return `<div class="mistake-card">
-    <div class="q">${esc(m.content)}</div>
+  const mastered = (m.review_status || "pending") === "mastered";
+  const statusBadge = mastered
+    ? `<span class="badge online dot">已掌握</span>`
+    : `<span class="badge offline dot">待复习</span>`;
+  const toggleBtn = mastered
+    ? `<button class="btn ghost sm" data-toggle="${m.id}" data-to="pending">↩ 重新待复习</button>`
+    : `<button class="btn sm" data-toggle="${m.id}" data-to="mastered">✓ 标记已掌握</button>`;
+  return `<div class="mistake-card${mastered ? " mastered" : ""}">
+    <div class="between" style="align-items:flex-start;gap:10px">
+      <div class="q" style="flex:1">${esc(m.content)}</div>
+      ${statusBadge}
+    </div>
     <div class="diag-grid">
       <div class="diag-pill"><span class="lab">错误类型</span><span class="val">${esc(m.error_type)}</span></div>
       <div class="diag-pill"><span class="lab">对应知识点</span><span class="val" style="color:var(--primary-deep)">${esc(m.knowledge_point || "未分类")}</span></div>
     </div>
     ${m.error_type_reason ? `<div class="reason">${esc(m.error_type_reason)}</div>` : ""}
     ${snips ? `<div class="cite-title" style="font-size:12px;color:var(--amber);font-weight:700;margin-bottom:8px">📚 推荐复习片段</div>${snips}` : ""}
+    <div class="between" style="margin-top:10px">${mastered ? `<span class="faint" style="font-size:12px">已于 ${esc((m.reviewed_at || "").slice(0, 10))} 掌握</span>` : `<span></span>`}${toggleBtn}</div>
   </div>`;
+}
+
+async function toggleMistakeStatus(id, to) {
+  try {
+    await api.setMistakeStatus(id, to);
+    const m = mistakeCache.find((x) => x.id === id);
+    if (m) { m.review_status = to; m.reviewed_at = to === "mastered" ? new Date().toISOString() : null; }
+    toast(to === "mastered" ? "已标记掌握，掌握度将随之回升" : "已移回待复习");
+    renderMistakeList();
+    try { renderReport(await api.report(state.courseId)); } catch {}
+  } catch (e) { toast(e.message || "操作失败", true); }
 }
 
 async function submitMistake() {
@@ -483,12 +599,13 @@ async function submitMistake() {
   if (!content) { toast("请填写错题内容", true); return; }
   btn.disabled = true; btn.innerHTML = `<span class="spinner"></span> 诊断中…`;
   try {
-    const res = await api.addMistake({ content, my_answer: $("#mMine").value.trim(), correct_answer: $("#mCorrect").value.trim() });
+    const res = await api.addMistake({ content, my_answer: $("#mMine").value.trim(), correct_answer: $("#mCorrect").value.trim(), course_id: state.courseId });
     $("#mResult").innerHTML = `<div class="reason" style="background:var(--accent-soft);color:#0a857a">✓ 已归类为「${esc(res.error_type)}」，对应知识点「${esc(res.knowledge_point || "未分类")}」</div>`;
     $("#mContent").value = ""; $("#mMine").value = ""; $("#mCorrect").value = "";
     toast("诊断完成，已加入错题本");
-    const [list, report] = await Promise.all([api.mistakes(), api.report()]);
-    renderReport(report); renderMistakeList(list);
+    const [list, report] = await Promise.all([api.mistakes(state.courseId), api.report(state.courseId)]);
+    mistakeCache = list;
+    renderReport(report); renderMistakeList();
   } catch (e) { toast(e.message || "诊断失败", true); }
   finally { btn.disabled = false; btn.innerHTML = "🎯 诊断并归类"; }
 }

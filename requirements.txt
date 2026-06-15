@@ -6,6 +6,7 @@ pydantic>=2.6
 python-multipart>=0.0.9      # 文件上传
 PyMuPDF>=1.24                # PDF 解析（import fitz）
 numpy>=1.26                  # 向量检索（余弦相似度向量库）
+alembic>=1.13                # 数据库迁移（缺失时自动回退内置建表，不阻断启动）
 
 # 可选依赖（按需安装，缺失时系统自动降级，不影响核心闭环运行）
 # python-pptx>=0.6.23        # 解析 PPT/PPTX 课件

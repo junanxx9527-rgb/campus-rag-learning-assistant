@@ -13,8 +13,8 @@ from typing import Optional
 import numpy as np
 
 from ..database import get_conn, now
-from ..rag import retriever
-from ..rag.embeddings import _tokenize, get_embedder
+from ..rag import llm, retriever
+from ..rag.embeddings import get_embedder
 from . import qa
 
 ERROR_TYPES = {
@@ -26,8 +26,6 @@ ERROR_TYPES = {
 
 # --------------------------------------------------------------------------- 错误类型
 def classify_error_type(text: str) -> tuple[str, str]:
-    tokens = _tokenize(text)
-    token_str = "".join(tokens)
     scores: dict[str, int] = {}
     hits: dict[str, list[str]] = {}
     for etype, kws in ERROR_TYPES.items():
@@ -102,9 +100,10 @@ def add_mistake(user_id: int, course_id: int, content: str, my_answer: str = "",
              json.dumps(diagnosis, ensure_ascii=False), now()),
         )
         mistake_id = int(cur.lastrowid)
+        # 仅记录活动事件（minutes=0）；真实学习时长由前端心跳上报
         conn.execute(
             "INSERT INTO study_logs(user_id, course_id, activity, minutes, created_at) VALUES(?,?,?,?,?)",
-            (user_id, course_id, "mistake", 2.0, now()),
+            (user_id, course_id, "mistake", 0.0, now()),
         )
 
     return {
@@ -119,13 +118,20 @@ def add_mistake(user_id: int, course_id: int, content: str, my_answer: str = "",
     }
 
 
-def list_mistakes(user_id: int, course_id: int, limit: int = 50) -> list[dict]:
+def list_mistakes(user_id: int, course_id: int, status: Optional[str] = None, limit: int = 50) -> list[dict]:
+    sql = (
+        "SELECT id, content, my_answer, correct_answer, error_type, kp_name, diagnosis_json,"
+        " review_status, reviewed_at, created_at"
+        " FROM mistakes WHERE user_id=? AND course_id=?"
+    )
+    params: list = [user_id, course_id]
+    if status in ("pending", "mastered"):
+        sql += " AND review_status=?"
+        params.append(status)
+    sql += " ORDER BY id DESC LIMIT ?"
+    params.append(limit)
     with get_conn() as conn:
-        rows = conn.execute(
-            "SELECT id, content, my_answer, correct_answer, error_type, kp_name, diagnosis_json, created_at"
-            " FROM mistakes WHERE user_id=? AND course_id=? ORDER BY id DESC LIMIT ?",
-            (user_id, course_id, limit),
-        ).fetchall()
+        rows = conn.execute(sql, params).fetchall()
     out = []
     for r in rows:
         d = dict(r)
@@ -137,15 +143,48 @@ def list_mistakes(user_id: int, course_id: int, limit: int = 50) -> list[dict]:
     return out
 
 
+def set_review_status(user_id: int, mistake_id: int, status: str) -> bool:
+    """标记错题复习状态：mastered（已掌握）/ pending（待复习）。
+
+    仅本人可改（带 user_id 校验）。标记已掌握后，该错题不再计入掌握度扣分与薄弱点排名，
+    从而把「诊断 → 复习 → 掌握」闭环合上。
+    """
+    if status not in ("pending", "mastered"):
+        raise ValueError("status 取值需为 pending 或 mastered")
+    reviewed_at = now() if status == "mastered" else None
+    with get_conn() as conn:
+        cur = conn.execute(
+            "UPDATE mistakes SET review_status=?, reviewed_at=? WHERE id=? AND user_id=?",
+            (status, reviewed_at, mistake_id, user_id),
+        )
+        if cur.rowcount == 0:
+            return False
+        # 记一次复习活动事件（minutes=0，真实时长仍由心跳统计）
+        row = conn.execute("SELECT course_id FROM mistakes WHERE id=?", (mistake_id,)).fetchone()
+        if row:
+            conn.execute(
+                "INSERT INTO study_logs(user_id, course_id, activity, minutes, created_at) VALUES(?,?,?,?,?)",
+                (user_id, row["course_id"], "review", 0.0, now()),
+            )
+    return True
+
+
 def weak_point_report(user_id: int, course_id: int) -> dict:
-    """薄弱点诊断报告：按知识点统计错误频次，并给出复习建议片段。"""
+    """薄弱点诊断报告：按知识点统计「待复习」错误频次，并给出复习建议片段。
+
+    已标记「已掌握」的错题视为已攻克，不再计入薄弱点排名（但仍计入 mastered_count 体现进度）。
+    """
     with get_conn() as conn:
         rows = conn.execute(
             "SELECT kp_name, knowledge_point_id, error_type, COUNT(*) cnt"
-            " FROM mistakes WHERE user_id=? AND course_id=?"
+            " FROM mistakes WHERE user_id=? AND course_id=? AND review_status='pending'"
             " GROUP BY kp_name, error_type ORDER BY cnt DESC",
             (user_id, course_id),
         ).fetchall()
+        mastered_count = conn.execute(
+            "SELECT COUNT(*) c FROM mistakes WHERE user_id=? AND course_id=? AND review_status='mastered'",
+            (user_id, course_id),
+        ).fetchone()["c"]
 
     by_kp: dict[str, dict] = {}
     for r in rows:
@@ -161,20 +200,57 @@ def weak_point_report(user_id: int, course_id: int) -> dict:
         chunk_scores = retriever.retrieve(item["knowledge_point"], course_id=course_id, top_k=2)
         item["review_snippets"] = qa._to_citations(qa._hydrate(chunk_scores))
 
-    total_mistakes = sum(i["total"] for i in ranked)
+    total_pending = sum(i["total"] for i in ranked)
     return {
-        "total_mistakes": total_mistakes,
+        "total_mistakes": total_pending,          # 待复习（仍是薄弱点）的错题数
+        "mastered_count": mastered_count,         # 已掌握的错题数（复习进度）
         "weak_points": ranked,
-        "summary": _summary_text(ranked, total_mistakes),
+        "summary": _summary_text(ranked, total_pending, mastered_count),
     }
 
 
-def _summary_text(ranked: list[dict], total: int) -> str:
+def generate_practice(user_id: int, course_id: int, knowledge_point: Optional[str] = None) -> dict:
+    """针对薄弱点出一道巩固练习题。
+
+    未指定知识点时，自动取当前最薄弱（待复习错误最多）的知识点；无薄弱点则提示无需练习。
+    与问答同源：检索课程知识库片段作为命题/复习依据，并附引用溯源。
+    """
+    kp = (knowledge_point or "").strip()
+    if not kp:
+        rep = weak_point_report(user_id, course_id)
+        if not rep["weak_points"]:
+            return {"available": False, "message": "暂无待复习的薄弱点，继续保持！"}
+        kp = rep["weak_points"][0]["knowledge_point"]
+
+    chunk_scores = retriever.retrieve(kp, course_id=course_id, top_k=3)
+    contexts = qa._hydrate(chunk_scores)
+    practice, mode = llm.generate_practice(kp, contexts)
+    citations = qa._to_citations(contexts)
+
+    with get_conn() as conn:                       # 记一次练习活动事件（真实时长由心跳统计）
+        conn.execute(
+            "INSERT INTO study_logs(user_id, course_id, activity, minutes, created_at) VALUES(?,?,?,?,?)",
+            (user_id, course_id, "practice", 0.0, now()),
+        )
+
+    return {
+        "available": True,
+        "knowledge_point": kp,
+        "mode": mode,
+        "citations": citations,
+        **practice,
+    }
+
+
+def _summary_text(ranked: list[dict], total: int, mastered: int = 0) -> str:
     if total == 0:
+        if mastered:
+            return f"太棒了！已掌握 {mastered} 道错题，当前没有待复习的薄弱点，继续保持。"
         return "暂无错题记录，录入错题后即可生成薄弱点诊断报告。"
     top = ranked[0]
     names = "、".join(i["knowledge_point"] for i in ranked[:3])
+    tail = f"已掌握 {mastered} 道。" if mastered else ""
     return (
-        f"共记录 {total} 道错题，集中在「{names}」等知识点。"
-        f"其中「{top['knowledge_point']}」错误最多（{top['total']} 次），建议优先复习。"
+        f"待复习 {total} 道错题，集中在「{names}」等知识点。"
+        f"其中「{top['knowledge_point']}」错误最多（{top['total']} 次），建议优先复习。{tail}"
     )

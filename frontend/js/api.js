@@ -21,13 +21,20 @@ async function request(method, path, body, isForm = false) {
   const text = await resp.text();
   try { data = text ? JSON.parse(text) : null; } catch { data = text; }
   if (!resp.ok) {
-    const detail = (data && data.detail) || resp.statusText || "请求失败";
-    const err = new Error(typeof detail === "string" ? detail : JSON.stringify(detail));
+    const detail = (data && data.detail) ?? resp.statusText ?? "请求失败";
+    let msg;
+    if (typeof detail === "string") msg = detail;
+    else if (Array.isArray(detail)) msg = detail.map((d) => d?.msg || "输入有误").join("；");  // 422 校验错误
+    else msg = "请求失败";
+    const err = new Error(msg);
     err.status = resp.status;
     throw err;
   }
   return data;
 }
+
+// 拼接 ?course_id=，仅在传入有效课程时附加
+const cq = (courseId) => (courseId ? `?course_id=${encodeURIComponent(courseId)}` : "");
 
 export const api = {
   get: (p) => request("GET", p),
@@ -44,21 +51,23 @@ export const api = {
   // 系统 / 课程
   system: () => request("GET", "/api/system"),
   courses: () => request("GET", "/api/courses"),
-  knowledgePoints: () => request("GET", "/api/knowledge-points"),
+  knowledgePoints: (courseId) => request("GET", "/api/knowledge-points" + cq(courseId)),
 
   // 资料
-  documents: () => request("GET", "/api/documents"),
+  documents: (courseId) => request("GET", "/api/documents" + cq(courseId)),
   deleteDocument: (id) => request("DELETE", `/api/documents/${id}`),
 
   // 问答
-  ask: (question) => request("POST", "/api/qa/ask", { question }),
-  qaHistory: () => request("GET", "/api/qa/history"),
+  ask: (question, courseId) => request("POST", "/api/qa/ask", { question, course_id: courseId }),
+  qaHistory: (courseId) => request("GET", "/api/qa/history" + cq(courseId)),
 
   // 错题
   addMistake: (b) => request("POST", "/api/mistakes", b),
-  mistakes: () => request("GET", "/api/mistakes"),
-  report: () => request("GET", "/api/mistakes/report"),
+  mistakes: (courseId) => request("GET", "/api/mistakes" + cq(courseId)),
+  setMistakeStatus: (id, status) => request("PATCH", `/api/mistakes/${id}/status`, { status }),
+  report: (courseId) => request("GET", "/api/mistakes/report" + cq(courseId)),
 
   // 分析
-  dashboard: () => request("GET", "/api/analytics/dashboard"),
+  dashboard: (courseId) => request("GET", "/api/analytics/dashboard" + cq(courseId)),
+  heartbeat: (seconds, courseId) => request("POST", "/api/analytics/heartbeat", { seconds, course_id: courseId }),
 };

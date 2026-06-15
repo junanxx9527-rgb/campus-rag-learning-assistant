@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 from pathlib import Path
 from typing import List, Optional
@@ -50,8 +51,12 @@ class VectorStore:
         self.chunk_ids, self.doc_ids, self.course_ids = [], [], []
 
     def _save(self) -> None:
-        np.save(self._vec_path, self.vectors)
-        self._meta_path.write_text(
+        # 原子写：先写临时文件再 os.replace，避免写一半崩溃损坏向量库
+        tmp_vec = self.dir / "vectors.tmp.npy"          # np.save 要求 .npy 后缀，显式给全
+        tmp_meta = self.dir / "meta.tmp.json"
+        with open(tmp_vec, "wb") as f:
+            np.save(f, self.vectors)
+        tmp_meta.write_text(
             json.dumps(
                 {
                     "chunk_ids": self.chunk_ids,
@@ -63,6 +68,8 @@ class VectorStore:
             ),
             encoding="utf-8",
         )
+        os.replace(tmp_vec, self._vec_path)
+        os.replace(tmp_meta, self._meta_path)
 
     def ensure_signature(self, signature: str) -> None:
         """若 Embedding 后端发生变化（维度/模型不一致），清空旧向量等待重建。"""

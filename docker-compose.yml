@@ -1,0 +1,26 @@
+# 一键起服务：docker compose up --build
+# 数据（SQLite、向量库、上传、示例）持久化在命名卷 campusdata。
+services:
+  app:
+    build: .
+    image: campus-rag:latest
+    ports:
+      - "8000:8000"
+    environment:
+      HOST: "0.0.0.0"
+      # —— 接入真实大模型（可选），取消注释并填值 ——
+      # LLM_BASE_URL: "https://api.deepseek.com/v1"
+      # LLM_API_KEY: "sk-xxxx"
+      # LLM_MODEL: "deepseek-chat"
+      # EMBED_BASE_URL: "https://dashscope.aliyuncs.com/compatible-mode/v1"
+      # EMBED_API_KEY: "sk-xxxx"
+      # EMBED_MODEL: "text-embedding-v3"
+      # —— 生产建议覆盖 ——
+      # SECRET_KEY: "请改为随机强密钥"
+      # CORS_ORIGINS: "https://your-domain.example"
+    volumes:
+      - campusdata:/app/data
+    restart: unless-stopped
+
+volumes:
+  campusdata:

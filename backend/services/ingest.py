@@ -1,13 +1,24 @@
 """课程资料入库：解析 → 分块 → 写库 → 向量化。"""
 from __future__ import annotations
 
-import shutil
+import re
+import secrets
 from pathlib import Path
 from typing import Optional
 
 from ..config import UPLOAD_DIR
 from ..database import get_conn, now
 from ..rag import chunking, retriever
+
+
+def _safe_filename(name: str) -> str:
+    """重新生成安全的存储文件名，防路径穿越/特殊字符/超长。"""
+    base = Path(name).name                              # 去掉任何目录成分
+    base = base.replace("\x00", "")
+    # 仅保留常见安全字符，其余替换为下划线
+    base = re.sub(r"[^A-Za-z0-9._一-鿿-]", "_", base)
+    base = base.lstrip(".") or "file"                   # 防止以点开头（隐藏/遍历）
+    return base[:120]
 
 
 def _persist_document(course_id: int, filename: str, stored_path: str, size: int, uploaded_by: Optional[int]) -> int:
@@ -57,11 +68,16 @@ def ingest_file(course_id: int, src_path: Path, original_name: str, uploaded_by:
 
 
 def save_upload(course_id: int, original_name: str, data: bytes, uploaded_by: Optional[int] = None) -> dict:
-    """保存上传内容到磁盘后入库。"""
-    safe = original_name.replace("/", "_").replace("\\", "_")
-    dest = UPLOAD_DIR / f"c{course_id}_{now().replace(':', '')}_{safe}"
+    """保存上传内容到磁盘后入库。存储文件名重新生成，并加随机串避免碰撞覆盖。"""
+    safe = _safe_filename(original_name)
+    dest = UPLOAD_DIR / f"c{course_id}_{now().replace(':', '')}_{secrets.token_hex(4)}_{safe}"
     dest.write_bytes(data)
-    return ingest_file(course_id, dest, original_name, uploaded_by)
+    try:
+        return ingest_file(course_id, dest, original_name, uploaded_by)
+    except Exception:
+        # 入库（解析/分块/向量化）失败时清理已落盘文件，避免磁盘孤儿
+        dest.unlink(missing_ok=True)
+        raise
 
 
 def list_documents(course_id: int) -> list[dict]:

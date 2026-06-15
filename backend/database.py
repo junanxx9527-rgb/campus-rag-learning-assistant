@@ -9,19 +9,22 @@ import hashlib
 import secrets
 import sqlite3
 from contextlib import contextmanager
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Iterator, Optional
 
-from .config import DB_PATH
+from .config import DB_PATH, settings
 
 PILOT_COURSE_NAME = "Python基础"
 
 
 @contextmanager
 def get_conn() -> Iterator[sqlite3.Connection]:
-    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    # timeout：并发写入时最多等待 30s 而非立即抛 "database is locked"
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False, timeout=30.0)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA journal_mode = WAL")     # 读写并发更友好
+    conn.execute("PRAGMA busy_timeout = 30000")
     try:
         yield conn
         conn.commit()
@@ -30,19 +33,37 @@ def get_conn() -> Iterator[sqlite3.Connection]:
 
 
 # --------------------------------------------------------------------------- 口令
-def hash_password(password: str, salt: Optional[str] = None) -> tuple[str, str]:
+def hash_password(password: str, salt: Optional[str] = None, iterations: Optional[int] = None) -> tuple[str, str, int]:
+    """返回 (hash_hex, salt, iterations)。迭代数默认取配置（OWASP 推荐 ≥600k）。"""
     salt = salt or secrets.token_hex(16)
-    dk = hashlib.pbkdf2_hmac("sha256", password.encode(), salt.encode(), 120_000)
-    return dk.hex(), salt
+    iterations = iterations or settings.PBKDF2_ITERATIONS
+    dk = hashlib.pbkdf2_hmac("sha256", password.encode(), salt.encode(), iterations)
+    return dk.hex(), salt, iterations
 
 
-def verify_password(password: str, pw_hash: str, salt: str) -> bool:
-    calc, _ = hash_password(password, salt)
+def verify_password(password: str, pw_hash: str, salt: str, iterations: int = 120_000) -> bool:
+    """按存储的迭代数校验（兼容历史 120k 旧哈希）。"""
+    calc, _, _ = hash_password(password, salt, iterations)
     return secrets.compare_digest(calc, pw_hash)
 
 
 def now() -> str:
     return datetime.now().isoformat(timespec="seconds")
+
+
+# --------------------------------------------------------------------------- 会话
+def create_session(conn: sqlite3.Connection, user_id: int) -> str:
+    """签发带有效期的会话令牌，并顺带清理该用户的过期会话。"""
+    token = secrets.token_urlsafe(32)
+    created = datetime.now()
+    expires = created + timedelta(hours=max(1, settings.SESSION_TTL_HOURS))
+    conn.execute(
+        "INSERT INTO sessions(token, user_id, created_at, expires_at) VALUES(?,?,?,?)",
+        (token, user_id, created.isoformat(timespec="seconds"), expires.isoformat(timespec="seconds")),
+    )
+    conn.execute("DELETE FROM sessions WHERE user_id=? AND expires_at IS NOT NULL AND expires_at < ?",
+                 (user_id, now()))
+    return token
 
 
 # --------------------------------------------------------------------------- 建表
@@ -52,6 +73,7 @@ CREATE TABLE IF NOT EXISTS users (
     username TEXT UNIQUE NOT NULL,
     password_hash TEXT NOT NULL,
     salt TEXT NOT NULL,
+    pw_iterations INTEGER NOT NULL DEFAULT 600000,
     role TEXT NOT NULL DEFAULT 'student',     -- student | teacher
     display_name TEXT NOT NULL,
     created_at TEXT NOT NULL
@@ -61,6 +83,7 @@ CREATE TABLE IF NOT EXISTS sessions (
     token TEXT PRIMARY KEY,
     user_id INTEGER NOT NULL,
     created_at TEXT NOT NULL,
+    expires_at TEXT,
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 );
 
@@ -124,6 +147,8 @@ CREATE TABLE IF NOT EXISTS mistakes (
     knowledge_point_id INTEGER,
     kp_name TEXT DEFAULT '',
     diagnosis_json TEXT DEFAULT '{}',
+    review_status TEXT NOT NULL DEFAULT 'pending',   -- pending | mastered
+    reviewed_at TEXT,
     created_at TEXT NOT NULL
 );
 
@@ -154,10 +179,46 @@ DEFAULT_KNOWLEDGE_POINTS = [
 ]
 
 
-def init_db() -> None:
-    with get_conn() as conn:
-        conn.executescript(SCHEMA)
+def _legacy_apply_schema(conn: sqlite3.Connection) -> None:
+    """无 Alembic 时的回退建表：幂等 DDL + 早期库的列补丁。
 
+    与 migrations/versions/0001_initial.py 保持一致；Alembic 可用时不会走到这里。
+    """
+    conn.executescript(SCHEMA)
+    scols = {r["name"] for r in conn.execute("PRAGMA table_info(sessions)").fetchall()}
+    if "expires_at" not in scols:
+        conn.execute("ALTER TABLE sessions ADD COLUMN expires_at TEXT")
+    ucols = {r["name"] for r in conn.execute("PRAGMA table_info(users)").fetchall()}
+    if "pw_iterations" not in ucols:
+        conn.execute("ALTER TABLE users ADD COLUMN pw_iterations INTEGER NOT NULL DEFAULT 120000")
+    mcols = {r["name"] for r in conn.execute("PRAGMA table_info(mistakes)").fetchall()}
+    if "review_status" not in mcols:
+        conn.execute("ALTER TABLE mistakes ADD COLUMN review_status TEXT NOT NULL DEFAULT 'pending'")
+    if "reviewed_at" not in mcols:
+        conn.execute("ALTER TABLE mistakes ADD COLUMN reviewed_at TEXT")
+
+
+def ensure_schema() -> None:
+    """用 Alembic 迁移到最新版本；Alembic 不可用时回退到内置幂等建表。"""
+    try:
+        from .migrate import upgrade_to_head
+    except Exception:
+        upgrade_to_head = None  # type: ignore
+
+    if upgrade_to_head is not None:
+        try:
+            upgrade_to_head()
+            return
+        except Exception as exc:  # 迁移失败不应阻断启动（开发环境）→ 回退
+            print(f"[db] Alembic 迁移失败，回退内置建表：{exc}")
+
+    with get_conn() as conn:
+        _legacy_apply_schema(conn)
+
+
+def seed_defaults() -> None:
+    """写入默认课程、知识点与演示账户（幂等）。"""
+    with get_conn() as conn:
         # 默认课程
         row = conn.execute("SELECT id FROM courses WHERE name=?", (PILOT_COURSE_NAME,)).fetchone()
         if row is None:
@@ -187,11 +248,18 @@ def init_db() -> None:
         for username, pw, role, display in defaults:
             exists = conn.execute("SELECT 1 FROM users WHERE username=?", (username,)).fetchone()
             if not exists:
-                h, s = hash_password(pw)
+                h, s, it = hash_password(pw)
                 conn.execute(
-                    "INSERT INTO users(username, password_hash, salt, role, display_name, created_at) VALUES(?,?,?,?,?,?)",
-                    (username, h, s, role, display, now()),
+                    "INSERT INTO users(username, password_hash, salt, pw_iterations, role, display_name, created_at)"
+                    " VALUES(?,?,?,?,?,?,?)",
+                    (username, h, s, it, role, display, now()),
                 )
+
+
+def init_db() -> None:
+    """应用启动入口：迁移 schema 到最新 + 写入默认数据。"""
+    ensure_schema()
+    seed_defaults()
 
 
 def get_pilot_course_id() -> int:
