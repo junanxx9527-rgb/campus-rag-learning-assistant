@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import re
+import time
 from typing import List, Optional
 
 from ..config import settings
@@ -81,12 +82,32 @@ _SYSTEM_PROMPT = (
 )
 
 
-def _online_answer(question: str, contexts: List[dict]) -> Optional[str]:
+def _chat_completion(messages: List[dict], temperature: float) -> Optional[str]:
+    """调用 OpenAI 兼容 /chat/completions，带超时与有限重试。失败返回 None（上层降级）。"""
     try:
         import httpx
     except ImportError:
         return None
 
+    url = f"{settings.LLM_BASE_URL.rstrip('/')}/chat/completions"
+    payload = {"model": settings.LLM_MODEL, "messages": messages, "temperature": temperature}
+    headers = {"Authorization": f"Bearer {settings.LLM_API_KEY}"}
+    attempts = max(1, settings.LLM_MAX_RETRIES + 1)
+    last_exc: Optional[Exception] = None
+    for i in range(attempts):
+        try:
+            resp = httpx.post(url, headers=headers, json=payload, timeout=float(settings.LLM_TIMEOUT_S))
+            resp.raise_for_status()
+            return resp.json()["choices"][0]["message"]["content"].strip()
+        except Exception as exc:  # 网络/超时/HTTP 错误：重试，最终降级
+            last_exc = exc
+            if i < attempts - 1:
+                time.sleep(0.6 * (i + 1))
+    print(f"[llm] 在线生成失败（{attempts} 次尝试），降级离线：{last_exc}")
+    return None
+
+
+def _online_answer(question: str, contexts: List[dict]) -> Optional[str]:
     ctx_text = "\n\n".join(
         f"[资料{i+1}] 来源：《{c.get('source','')}》 章节：{c.get('section','')}\n{c.get('text','')}"
         for i, c in enumerate(contexts)
@@ -96,25 +117,13 @@ def _online_answer(question: str, contexts: List[dict]) -> Optional[str]:
         f"【学生问题】{question}\n\n"
         "请基于以上参考资料作答，并在必要处说明依据哪条资料。"
     )
-    try:
-        resp = httpx.post(
-            f"{settings.LLM_BASE_URL.rstrip('/')}/chat/completions",
-            headers={"Authorization": f"Bearer {settings.LLM_API_KEY}"},
-            json={
-                "model": settings.LLM_MODEL,
-                "messages": [
-                    {"role": "system", "content": _SYSTEM_PROMPT},
-                    {"role": "user", "content": user_prompt},
-                ],
-                "temperature": 0.3,
-            },
-            timeout=120.0,
-        )
-        resp.raise_for_status()
-        return resp.json()["choices"][0]["message"]["content"].strip()
-    except Exception as exc:
-        print(f"[llm] 在线生成失败，降级离线：{exc}")
-        return None
+    return _chat_completion(
+        [
+            {"role": "system", "content": _SYSTEM_PROMPT},
+            {"role": "user", "content": user_prompt},
+        ],
+        temperature=0.3,
+    )
 
 
 # --------------------------------------------------------------------------- 对外
@@ -131,17 +140,82 @@ def chat(messages: List[dict]) -> Optional[str]:
     """通用对话接口（在线模式可用，离线返回 None）。供错题分类等可选增强使用。"""
     if not settings.llm_online:
         return None
-    try:
-        import httpx
+    return _chat_completion(messages, temperature=0.2)
 
-        resp = httpx.post(
-            f"{settings.LLM_BASE_URL.rstrip('/')}/chat/completions",
-            headers={"Authorization": f"Bearer {settings.LLM_API_KEY}"},
-            json={"model": settings.LLM_MODEL, "messages": messages, "temperature": 0.2},
-            timeout=120.0,
-        )
-        resp.raise_for_status()
-        return resp.json()["choices"][0]["message"]["content"].strip()
-    except Exception as exc:
-        print(f"[llm] chat 调用失败：{exc}")
+
+# --------------------------------------------------------------------------- 针对薄弱点出题
+_PRACTICE_SYSTEM = (
+    "你是一位高校课程命题老师。请依据【参考资料】，针对指定知识点出一道用于巩固复习的练习题。"
+    "题目须紧扣资料、难度适中、可独立作答。"
+    "必须只输出一个 JSON 对象，字段为：question（题干）、answer（参考答案）、explanation（解析，说明作答依据）。"
+    "不要输出 JSON 以外的任何文字，不要使用代码块包裹。"
+)
+
+
+def _parse_practice_json(raw: str) -> Optional[dict]:
+    """从模型输出中稳健提取练习题 JSON（容忍代码块/前后缀文字）。"""
+    import json
+
+    text = raw.strip()
+    if text.startswith("```"):
+        text = text.strip("`")
+        text = text[text.find("{"):] if "{" in text else text
+    start, end = text.find("{"), text.rfind("}")
+    if start == -1 or end == -1 or end <= start:
         return None
+    try:
+        obj = json.loads(text[start:end + 1])
+    except Exception:
+        return None
+    q = (obj.get("question") or "").strip()
+    if not q:
+        return None
+    return {
+        "question": q,
+        "answer": (obj.get("answer") or "").strip(),
+        "explanation": (obj.get("explanation") or "").strip(),
+    }
+
+
+def _online_practice(knowledge_point: str, contexts: List[dict]) -> Optional[dict]:
+    ctx_text = "\n\n".join(
+        f"[资料{i+1}] 来源：《{c.get('source','')}》 章节：{c.get('section','')}\n{c.get('text','')}"
+        for i, c in enumerate(contexts)
+    ) or "（暂无课程资料片段，请基于该知识点的通识内容出题。）"
+    user_prompt = (
+        f"【知识点】{knowledge_point}\n\n【参考资料】\n{ctx_text}\n\n"
+        "请针对该知识点出一道巩固练习题，并按要求只输出 JSON。"
+    )
+    raw = _chat_completion(
+        [
+            {"role": "system", "content": _PRACTICE_SYSTEM},
+            {"role": "user", "content": user_prompt},
+        ],
+        temperature=0.7,
+    )
+    return _parse_practice_json(raw) if raw else None
+
+
+def _offline_practice(knowledge_point: str, contexts: List[dict]) -> dict:
+    """离线降级：无法真正命题，转为基于资料片段的「复述自测」练习。"""
+    if contexts:
+        head = contexts[0].get("text", "").strip()[:200]
+        return {
+            "question": f"请用自己的话解释「{knowledge_point}」的核心要点，并举一个具体例子说明其用法。",
+            "answer": "对照下方课程资料片段与「参考来源」自我核对。",
+            "explanation": "（离线模式）未配置在线大模型，暂以复述自测代替自动命题。参考片段：" + head + " …",
+        }
+    return {
+        "question": f"请复习「{knowledge_point}」相关章节后，用自己的话总结其要点与常见易错处。",
+        "answer": "知识库暂无对应资料，建议上传该知识点的课程资料后再练习。",
+        "explanation": "（离线模式）未检索到课程资料片段。",
+    }
+
+
+def generate_practice(knowledge_point: str, contexts: List[dict]) -> tuple[dict, str]:
+    """针对知识点生成一道练习题。返回 (练习题字典, 模式 'online'|'offline')。"""
+    if settings.llm_online:
+        p = _online_practice(knowledge_point, contexts)
+        if p:
+            return p, "online"
+    return _offline_practice(knowledge_point, contexts), "offline"

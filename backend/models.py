@@ -3,7 +3,9 @@ from __future__ import annotations
 
 from typing import List, Optional
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
+
+from .config import settings
 
 
 class LoginRequest(BaseModel):
@@ -31,7 +33,7 @@ class LoginResponse(BaseModel):
 
 
 class AskRequest(BaseModel):
-    question: str
+    question: str = Field(max_length=settings.MAX_QUESTION_CHARS)
     course_id: Optional[int] = None
     top_k: Optional[int] = None
 
@@ -53,9 +55,18 @@ class AskResponse(BaseModel):
 
 
 class MistakeRequest(BaseModel):
-    content: str
-    my_answer: Optional[str] = ""
-    correct_answer: Optional[str] = ""
+    content: str = Field(max_length=settings.MAX_MISTAKE_CHARS)
+    my_answer: Optional[str] = Field(default="", max_length=settings.MAX_ANSWER_CHARS)
+    correct_answer: Optional[str] = Field(default="", max_length=settings.MAX_ANSWER_CHARS)
+    course_id: Optional[int] = None
+
+
+class MistakeStatusRequest(BaseModel):
+    status: str          # pending | mastered
+
+
+class PracticeRequest(BaseModel):
+    knowledge_point: Optional[str] = Field(default=None, max_length=settings.MAX_QUESTION_CHARS)
     course_id: Optional[int] = None
 
 

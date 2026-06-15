@@ -1,9 +1,28 @@
-"""学习数据分析：学习时长趋势、知识点掌握度、错题类型分布。"""
+"""学习数据分析：学习时长趋势、知识点掌握度、错题类型分布、学习时长心跳。"""
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta
 
-from ..database import get_conn
+from ..config import settings
+from ..database import get_conn, now
+
+
+def record_heartbeat(user_id: int, course_id: int, seconds: float) -> dict:
+    """记录一次真实学习时长心跳。
+
+    单次计入分钟数封顶（STUDY_HEARTBEAT_MAX_MIN），防止挂机/伪造刷时长：
+    前端按固定间隔在页面可见且有交互时上报，异常大的值一律截断。
+    """
+    cap_min = max(0.5, float(settings.STUDY_HEARTBEAT_MAX_MIN))
+    minutes = max(0.0, min(seconds / 60.0, cap_min))
+    if minutes <= 0:
+        return {"recorded_minutes": 0.0}
+    with get_conn() as conn:
+        conn.execute(
+            "INSERT INTO study_logs(user_id, course_id, activity, minutes, created_at) VALUES(?,?,?,?,?)",
+            (user_id, course_id, "study", round(minutes, 3), now()),
+        )
+    return {"recorded_minutes": round(minutes, 3)}
 
 
 def study_time_trend(user_id: int, course_id: int, days: int = 14) -> list[dict]:
@@ -29,16 +48,23 @@ def knowledge_mastery(user_id: int, course_id: int) -> list[dict]:
         kps = conn.execute(
             "SELECT id, name FROM knowledge_points WHERE course_id=? ORDER BY id", (course_id,)
         ).fetchall()
+        # 仅「待复习」错题计入扣分；已掌握的错题视为已攻克，不再拉低掌握度
         err_rows = conn.execute(
-            "SELECT kp_name, COUNT(*) c FROM mistakes WHERE user_id=? AND course_id=? GROUP BY kp_name",
+            "SELECT kp_name, COUNT(*) c FROM mistakes"
+            " WHERE user_id=? AND course_id=? AND review_status='pending' GROUP BY kp_name",
             (user_id, course_id),
         ).fetchall()
         ask_rows = conn.execute(
             "SELECT COUNT(*) c FROM qa_history WHERE user_id=? AND course_id=?",
             (user_id, course_id),
         ).fetchone()
+        # 是否有学习活动（含已掌握错题）：用于决定掌握度基线，避免已复习完的学生被当作未学习
+        any_mistakes = conn.execute(
+            "SELECT COUNT(*) c FROM mistakes WHERE user_id=? AND course_id=?",
+            (user_id, course_id),
+        ).fetchone()["c"]
     errors = {r["kp_name"]: r["c"] for r in err_rows}
-    has_activity = (ask_rows["c"] or 0) > 0 or bool(errors)
+    has_activity = (ask_rows["c"] or 0) > 0 or any_mistakes > 0
     out = []
     for k in kps:
         e = errors.get(k["name"], 0)

@@ -1,0 +1,23 @@
+# 构建上下文裁剪：保留 data/sample（示例资料），排除运行时数据与无关文件
+.git
+.github
+.gitignore
+README.md
+**/__pycache__/
+*.pyc
+.pytest_cache/
+.venv/
+venv/
+node_modules/
+_verify/
+tests/
+.claude/
+.env
+*.log
+
+# 运行时数据（容器内由 entrypoint/init_db 重新生成；不进镜像）
+data/app.db
+data/app.db-*
+data/uploads/
+data/vectors/
+data/_*
